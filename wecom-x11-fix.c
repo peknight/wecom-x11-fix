@@ -92,8 +92,11 @@ static const char *const wecom_names[] = {
 #define OVERLAY_MIN_AREA 64
 #define MAX_OVERLAYS 8
 #define MAX_HOLES 64
+#define MAX_MENU_SHADOWS 8
+#define MENU_SHADOW_MAX_MARGIN 80
 #define SCAN_INTERVAL_MS 10000.0
 #define SCAN_DEBOUNCE_MS 250.0
+#define MENU_SCAN_DEBOUNCE_MS 10.0
 #define GLUE_INTERVAL_MS 50.0
 #define IDLE_GLUE_INTERVAL_MS 250.0
 #define HOT_WINDOW_MS 600.0
@@ -152,6 +155,39 @@ typedef struct {
     double applied_ms;
 } RingShape;
 
+/*
+ * A context menu and its Wine shadow.  The shadow is top-aligned with the
+ * menu instead of centred on it, so the transparent hole of the shadow ends
+ * a few pixels below the menu and the desktop shows through as a hard dark
+ * band.  The menu's own shape is subtracted from the shadow at the real
+ * offset to hide the shadow drawn over the menu edges, and a small filler
+ * window paints the exposed gap with the menu's bottom colour.
+ */
+typedef struct {
+    Window win;
+    XRectangle *base;
+    int base_count;
+    XRectangle *base_input;
+    int base_input_count;
+    int base_w, base_h;
+    XRectangle *applied;
+    int applied_count;
+    int captured;
+    double applied_ms;
+} MenuShadowPart;
+
+typedef struct {
+    Window menu;
+    Window shadow;
+    Window shadow_frame;
+    Window filler;
+    int filler_x, filler_y, filler_w, filler_h;
+    unsigned long filler_pixel;
+    MenuShadowPart parts[2];
+    int part_count;
+    int valid;
+} MenuShadow;
+
 typedef struct {
     Window main;
     Window frame;
@@ -196,6 +232,7 @@ static Atom atom_net_active_window;
 static Atom atom_xembed_info;
 
 static Target targets[MAX_TARGETS];
+static MenuShadow menu_shadows[MAX_MENU_SHADOWS];
 
 static int shape_event_base;
 
@@ -1564,6 +1601,602 @@ static XserverRegion owner_shape_region(Window win, int dx, int dy, int w,
     return XFixesCreateRegion(dpy, &hole, 1);
 }
 
+static void menu_shadow_part_restore(MenuShadowPart *p)
+{
+    XRectangle full;
+
+    if (!p->captured || p->win == None) {
+        return;
+    }
+    if (p->base_count > 0 && p->base != NULL) {
+        XShapeCombineRectangles(dpy, p->win, ShapeBounding, 0, 0, p->base,
+                                p->base_count, ShapeSet, Unsorted);
+    } else {
+        window_full_rect(p->win, &full);
+        XShapeCombineRectangles(dpy, p->win, ShapeBounding, 0, 0, &full, 1,
+                                ShapeSet, Unsorted);
+    }
+    if (p->base_input_count > 0 && p->base_input != NULL) {
+        XShapeCombineRectangles(dpy, p->win, ShapeInput, 0, 0, p->base_input,
+                                p->base_input_count, ShapeSet, Unsorted);
+    } else {
+        window_full_rect(p->win, &full);
+        XShapeCombineRectangles(dpy, p->win, ShapeInput, 0, 0, &full, 1,
+                                ShapeSet, Unsorted);
+    }
+    XFlush(dpy);
+}
+
+static void menu_shadow_part_drop(MenuShadowPart *p, int restore)
+{
+    if (restore) {
+        menu_shadow_part_restore(p);
+    }
+    if (p->base != NULL) {
+        XFree(p->base);
+    }
+    if (p->base_input != NULL) {
+        XFree(p->base_input);
+    }
+    if (p->applied != NULL) {
+        XFree(p->applied);
+    }
+    memset(p, 0, sizeof(*p));
+}
+
+static int menu_shadow_part_capture(MenuShadowPart *p, Window win)
+{
+    XRectangle *rects;
+    XRectangle *input_rects;
+    XRectangle full;
+    Rect r;
+    int count = 0;
+    int input_count = 0;
+    int ordering = 0;
+
+    memset(p, 0, sizeof(*p));
+    if (!win_rect(win, &r)) {
+        return 0;
+    }
+    p->win = win;
+    p->base_w = r.w;
+    p->base_h = r.h;
+    XShapeSelectInput(dpy, win, ShapeNotifyMask);
+
+    rects = XShapeGetRectangles(dpy, win, ShapeBounding, &count, &ordering);
+    if (rects == NULL) {
+        p->captured = 1;
+        return 1;
+    }
+    window_full_rect(win, &full);
+    if (count <= 0 || (count == 1 && rect_lists_equal(rects, 1, &full, 1))) {
+        XFree(rects);
+        p->captured = 1;
+        return 1;
+    }
+    p->base = rects;
+    p->base_count = count;
+
+    input_rects =
+        XShapeGetRectangles(dpy, win, ShapeInput, &input_count, &ordering);
+    if (input_rects != NULL && input_count > 0) {
+        p->base_input = input_rects;
+        p->base_input_count = input_count;
+    } else if (input_rects != NULL) {
+        XFree(input_rects);
+    }
+    p->captured = 1;
+    return 1;
+}
+
+static unsigned long menu_bottom_pixel(Window menu, const Rect *m)
+{
+    XImage *im;
+    unsigned long pixel = 0xffffff;
+
+    if (m->w <= 0 || m->h <= 0) {
+        return pixel;
+    }
+    im = XGetImage(dpy, menu, m->w / 2, m->h - 1, 1, 1, AllPlanes, ZPixmap);
+    if (im != NULL) {
+        pixel = XGetPixel(im, 0, 0);
+        XDestroyImage(im);
+    }
+    return pixel;
+}
+
+/*
+ * Count the fully transparent rows between the menu's bottom edge and the
+ * first shadow pixel.  Wine's menu shadow is top-aligned, so its transparent
+ * centre ends a few rows below the menu and leaves a gap that shows the
+ * desktop through.  Scanning the shadow's own pixels keeps this independent
+ * of the exact padding Wine chose.
+ */
+static int menu_shadow_gap(const MenuShadow *ms, const Rect *m, const Rect *s)
+{
+    XImage *im;
+    int local_x;
+    int start_y;
+    int gap = 0;
+
+    if (ms->shadow == None) {
+        return 0;
+    }
+    local_x = (m->x - s->x) + m->w / 2;
+    start_y = (m->y - s->y) + m->h;
+    if (local_x < 0 || local_x >= s->w || start_y < 0 || start_y >= s->h) {
+        return 0;
+    }
+    im = XGetImage(dpy, ms->shadow, local_x, start_y, 1, s->h - start_y,
+                   AllPlanes, ZPixmap);
+    if (im == NULL) {
+        return 0;
+    }
+    for (int y = 0; y < im->height; y++) {
+        unsigned long p = XGetPixel(im, 0, y);
+
+        if (((p >> 24) & 255) != 0) {
+            break;
+        }
+        gap++;
+    }
+    XDestroyImage(im);
+    return gap;
+}
+
+static void menu_shadow_filler_destroy(MenuShadow *ms)
+{
+    if (ms->filler != None) {
+        XDestroyWindow(dpy, ms->filler);
+        ms->filler = None;
+    }
+    ms->filler_x = 0;
+    ms->filler_y = 0;
+    ms->filler_w = 0;
+    ms->filler_h = 0;
+    ms->filler_pixel = 0;
+}
+
+static void menu_shadow_filler_update(MenuShadow *ms)
+{
+    XSetWindowAttributes swa;
+    unsigned long pixel;
+    Rect m, s;
+    int gap;
+    int x, y, w, h;
+
+    if (!win_rect(ms->menu, &m) || !win_rect(ms->shadow, &s)) {
+        menu_shadow_filler_destroy(ms);
+        return;
+    }
+    gap = menu_shadow_gap(ms, &m, &s);
+    if (gap <= 0 || gap > 16) {
+        menu_shadow_filler_destroy(ms);
+        return;
+    }
+    x = m.x;
+    y = m.y + m.h;
+    w = m.w;
+    h = gap;
+    pixel = menu_bottom_pixel(ms->menu, &m);
+    if (ms->filler != None &&
+        (ms->filler_w != w || ms->filler_h != h ||
+         ms->filler_pixel != pixel)) {
+        menu_shadow_filler_destroy(ms);
+    }
+    if (ms->filler == None) {
+        swa.override_redirect = True;
+        swa.background_pixel = pixel;
+        swa.border_pixel = 0;
+        ms->filler = XCreateWindow(dpy, root, x, y, w, h, 0, CopyFromParent,
+                                   InputOutput, CopyFromParent,
+                                   CWOverrideRedirect | CWBackPixel |
+                                       CWBorderPixel,
+                                   &swa);
+        if (ms->filler == None) {
+            return;
+        }
+        XShapeCombineRectangles(dpy, ms->filler, ShapeInput, 0, 0, NULL, 0,
+                                ShapeSet, Unsorted);
+        ms->filler_x = x;
+        ms->filler_y = y;
+        ms->filler_w = w;
+        ms->filler_h = h;
+        ms->filler_pixel = pixel;
+        XMapRaised(dpy, ms->filler);
+    } else if (ms->filler_x != x || ms->filler_y != y) {
+        XMoveWindow(dpy, ms->filler, x, y);
+        ms->filler_x = x;
+        ms->filler_y = y;
+    }
+    XFlush(dpy);
+}
+
+static void menu_shadow_drop(MenuShadow *ms, int restore)
+{
+    menu_shadow_filler_destroy(ms);
+    for (int i = 0; i < ms->part_count; i++) {
+        menu_shadow_part_drop(&ms->parts[i], restore);
+    }
+    memset(ms, 0, sizeof(*ms));
+}
+
+static void menu_shadow_apply_part(MenuShadow *ms, MenuShadowPart *p)
+{
+    Rect m, r;
+    XRectangle full;
+    XserverRegion region, cut;
+    XRectangle *want;
+    int nwant = 0;
+
+    if (!p->captured || p->win == None) {
+        return;
+    }
+    if (!win_rect(ms->menu, &m) || !win_rect(p->win, &r)) {
+        return;
+    }
+    if (p->base_w != r.w || p->base_h != r.h) {
+        Window win = p->win;
+
+        menu_shadow_part_drop(p, 0);
+        if (!menu_shadow_part_capture(p, win)) {
+            return;
+        }
+    }
+    if (p->base_count > 0 && p->base != NULL) {
+        region = XFixesCreateRegion(dpy, p->base, p->base_count);
+    } else {
+        window_full_rect(p->win, &full);
+        region = XFixesCreateRegion(dpy, &full, 1);
+    }
+
+    if (m.x < r.x + r.w && m.x + m.w > r.x && m.y < r.y + r.h &&
+        m.y + m.h > r.y) {
+        cut = owner_shape_region(ms->menu, m.x - r.x, m.y - r.y, m.w, m.h);
+        XFixesSubtractRegion(dpy, region, region, cut);
+        XFixesDestroyRegion(dpy, cut);
+    }
+
+    want = XFixesFetchRegion(dpy, region, &nwant);
+    if (want != NULL && !window_shape_is(p->win, want, nwant)) {
+        XFixesSetWindowShapeRegion(dpy, p->win, ShapeBounding, 0, 0, region);
+        XFixesSetWindowShapeRegion(dpy, p->win, ShapeInput, 0, 0, region);
+        XFlush(dpy);
+        p->applied_ms = now_ms();
+    }
+    if (want != NULL) {
+        if (p->applied != NULL) {
+            XFree(p->applied);
+        }
+        p->applied = want;
+        p->applied_count = nwant;
+    }
+    XFixesDestroyRegion(dpy, region);
+}
+
+static void menu_shadow_apply(MenuShadow *ms)
+{
+    if (!ms->valid) {
+        return;
+    }
+    for (int i = 0; i < ms->part_count; i++) {
+        menu_shadow_apply_part(ms, &ms->parts[i]);
+    }
+    menu_shadow_filler_update(ms);
+}
+
+static int menu_shadow_intact(const MenuShadow *ms)
+{
+    if (!ms->valid || ms->part_count <= 0) {
+        return 0;
+    }
+    for (int i = 0; i < ms->part_count; i++) {
+        const MenuShadowPart *p = &ms->parts[i];
+
+        if (!p->captured || p->applied == NULL) {
+            return 0;
+        }
+        if (!window_shape_is(p->win, p->applied, p->applied_count)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static MenuShadow *find_menu_shadow_by_shadow(Window win)
+{
+    for (int i = 0; i < MAX_MENU_SHADOWS; i++) {
+        MenuShadow *ms = &menu_shadows[i];
+
+        if (!ms->valid) {
+            continue;
+        }
+        for (int j = 0; j < ms->part_count; j++) {
+            if (ms->parts[j].win == win) {
+                return ms;
+            }
+        }
+    }
+    return NULL;
+}
+
+static int menu_window_name(Window win)
+{
+    char *name = NULL;
+    int match = 0;
+
+    if (XFetchName(dpy, win, &name) && name != NULL) {
+        match = strcasecmp(name, "menu") == 0;
+        XFree(name);
+    }
+    return match;
+}
+
+static void collect_menu_windows(Window parent, int depth, Window *found,
+                                 int max_found, int *nfound)
+{
+    Window root_ret, parent_ret, *children = NULL;
+    unsigned int nchildren = 0;
+
+    if (*nfound >= max_found) {
+        return;
+    }
+    if (!XQueryTree(dpy, parent, &root_ret, &parent_ret, &children,
+                    &nchildren)) {
+        return;
+    }
+    for (unsigned int i = 0; i < nchildren && *nfound < max_found; i++) {
+        Window win = children[i];
+        XWindowAttributes attr;
+
+        if (!XGetWindowAttributes(dpy, win, &attr)) {
+            continue;
+        }
+        if (attr.map_state == IsViewable && attr.depth == 24 &&
+            win_is_wecom(win) && menu_window_name(win)) {
+            int duplicate = 0;
+
+            for (int j = 0; j < *nfound; j++) {
+                if (found[j] == win) {
+                    duplicate = 1;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                found[(*nfound)++] = win;
+            }
+            continue;
+        }
+        if (depth < 4) {
+            collect_menu_windows(win, depth + 1, found, max_found, nfound);
+        }
+    }
+    if (children != NULL) {
+        XFree(children);
+    }
+}
+
+static void consider_menu_shadow_candidate(Window menu, const Rect *m,
+                                           unsigned long menu_pid, Window cand,
+                                           Window *best, int *best_area)
+{
+    XWindowAttributes attr;
+    Window trans = None;
+    Rect r;
+    int margin;
+    int area;
+
+    if (cand == None || cand == menu ||
+        !XGetWindowAttributes(dpy, cand, &attr)) {
+        return;
+    }
+    if (attr.map_state != IsViewable || attr.depth != 32 ||
+        !win_is_wecom(cand)) {
+        return;
+    }
+    if (menu_pid != 0 && win_pid(cand) != menu_pid) {
+        return;
+    }
+    if (!XGetTransientForHint(dpy, cand, &trans) || trans != menu) {
+        return;
+    }
+    if (!win_rect(cand, &r)) {
+        return;
+    }
+    margin = m->x - r.x;
+    if (margin < 0 || margin > MENU_SHADOW_MAX_MARGIN) {
+        return;
+    }
+    margin = m->y - r.y;
+    if (margin < 0 || margin > MENU_SHADOW_MAX_MARGIN) {
+        return;
+    }
+    margin = (r.x + r.w) - (m->x + m->w);
+    if (margin < 0 || margin > MENU_SHADOW_MAX_MARGIN) {
+        return;
+    }
+    margin = (r.y + r.h) - (m->y + m->h);
+    if (margin < 0 || margin > MENU_SHADOW_MAX_MARGIN) {
+        return;
+    }
+    area = r.w * r.h;
+    if (*best == None || area < *best_area) {
+        *best = cand;
+        *best_area = area;
+    }
+}
+
+static void find_menu_shadow_in_tree(Window parent, int depth, Window menu,
+                                     const Rect *m, unsigned long menu_pid,
+                                     Window *best, int *best_area)
+{
+    Window root_ret, parent_ret, *children = NULL;
+    unsigned int nchildren = 0;
+
+    if (!XQueryTree(dpy, parent, &root_ret, &parent_ret, &children,
+                    &nchildren)) {
+        return;
+    }
+    for (unsigned int i = 0; i < nchildren; i++) {
+        consider_menu_shadow_candidate(menu, m, menu_pid, children[i], best,
+                                       best_area);
+        if (depth < 3) {
+            find_menu_shadow_in_tree(children[i], depth + 1, menu, m,
+                                     menu_pid, best, best_area);
+        }
+    }
+    if (children != NULL) {
+        XFree(children);
+    }
+}
+
+static Window find_menu_shadow_window(Window menu, const Rect *m,
+                                      Window *frame_out)
+{
+    Window best = None;
+    int best_area = 0;
+    unsigned long menu_pid = win_pid(menu);
+
+    *frame_out = None;
+    find_menu_shadow_in_tree(root, 0, menu, m, menu_pid, &best, &best_area);
+    if (best != None) {
+        *frame_out = win_top_level(best);
+    }
+    return best;
+}
+
+static void menu_shadow_capture(MenuShadow *ms)
+{
+    XWindowAttributes attr;
+    Window menu_frame = win_top_level(ms->menu);
+
+    ms->part_count = 0;
+    XShapeSelectInput(dpy, ms->menu, ShapeNotifyMask);
+    if (ms->shadow != None && XGetWindowAttributes(dpy, ms->shadow, &attr) &&
+        attr.map_state == IsViewable && attr.depth == 32) {
+        if (menu_shadow_part_capture(&ms->parts[ms->part_count], ms->shadow)) {
+            ms->part_count++;
+        }
+    }
+    if (ms->shadow_frame != None && ms->shadow_frame != ms->shadow &&
+        ms->shadow_frame != ms->menu && ms->shadow_frame != menu_frame &&
+        XGetWindowAttributes(dpy, ms->shadow_frame, &attr) &&
+        attr.map_state == IsViewable && attr.depth == 32) {
+        if (menu_shadow_part_capture(&ms->parts[ms->part_count],
+                                     ms->shadow_frame)) {
+            ms->part_count++;
+        }
+    }
+    ms->valid = ms->part_count > 0;
+}
+
+static void scan_menu_shadows(void)
+{
+    Window found[MAX_MENU_SHADOWS];
+    int nfound = 0;
+
+    memset(found, 0, sizeof(found));
+    collect_menu_windows(root, 0, found, MAX_MENU_SHADOWS, &nfound);
+
+    for (int i = 0; i < MAX_MENU_SHADOWS; i++) {
+        MenuShadow *ms = &menu_shadows[i];
+        int seen = 0;
+        int seen_index = -1;
+
+        if (!ms->valid) {
+            continue;
+        }
+        for (int j = 0; j < nfound; j++) {
+            if (found[j] == ms->menu) {
+                seen = 1;
+                seen_index = j;
+                break;
+            }
+        }
+        if (!seen) {
+            logmsg("drop menu shadow %#lx of menu %#lx", ms->shadow, ms->menu);
+            menu_shadow_drop(ms, 1);
+            continue;
+        }
+
+        Rect m;
+        Window frame = None;
+        Window shadow = None;
+
+        if (!win_rect(ms->menu, &m)) {
+            menu_shadow_drop(ms, 1);
+            continue;
+        }
+        shadow = find_menu_shadow_window(ms->menu, &m, &frame);
+        if (shadow == None) {
+            menu_shadow_drop(ms, 1);
+            continue;
+        }
+        if (shadow != ms->shadow || frame != ms->shadow_frame) {
+            menu_shadow_drop(ms, 1);
+            ms->menu = found[seen_index];
+            ms->shadow = shadow;
+            ms->shadow_frame = frame;
+            menu_shadow_capture(ms);
+        }
+        menu_shadow_apply(ms);
+    }
+
+    for (int j = 0; j < nfound; j++) {
+        MenuShadow *slot = NULL;
+        Rect m;
+        Window frame = None;
+        Window shadow = None;
+
+        for (int i = 0; i < MAX_MENU_SHADOWS; i++) {
+            if (menu_shadows[i].valid && menu_shadows[i].menu == found[j]) {
+                slot = &menu_shadows[i];
+                break;
+            }
+        }
+        if (slot != NULL) {
+            continue;
+        }
+        if (!win_rect(found[j], &m)) {
+            continue;
+        }
+        shadow = find_menu_shadow_window(found[j], &m, &frame);
+        if (shadow == None) {
+            continue;
+        }
+        for (int i = 0; i < MAX_MENU_SHADOWS; i++) {
+            if (!menu_shadows[i].valid) {
+                slot = &menu_shadows[i];
+                break;
+            }
+        }
+        if (slot == NULL) {
+            break;
+        }
+        memset(slot, 0, sizeof(*slot));
+        slot->menu = found[j];
+        slot->shadow = shadow;
+        slot->shadow_frame = frame;
+        menu_shadow_capture(slot);
+        if (!slot->valid) {
+            memset(slot, 0, sizeof(*slot));
+            continue;
+        }
+        logmsg("menu shadow %#lx of menu %#lx (parts=%d)", slot->shadow,
+               slot->menu, slot->part_count);
+        menu_shadow_apply(slot);
+    }
+}
+
+static void menu_shadows_restore_all(void)
+{
+    for (int i = 0; i < MAX_MENU_SHADOWS; i++) {
+        if (menu_shadows[i].valid) {
+            menu_shadow_drop(&menu_shadows[i], 1);
+        }
+    }
+}
+
 /*
  * Wine only writes the shadow window's shape when it creates or repaints it.
  * After a maximize/unmaximize round trip the server can still hold the shape
@@ -2804,6 +3437,7 @@ int main(int argc, char **argv)
     XSync(dpy, False);
 
     double next_scan = now_ms();
+    double next_menu_scan = now_ms();
     double next_glue = now_ms();
     double next_shape = now_ms();
     double next_shape_watch = now_ms();
@@ -2815,8 +3449,12 @@ int main(int argc, char **argv)
             if (ev.type == MapNotify || ev.type == UnmapNotify ||
                 ev.type == DestroyNotify || ev.type == CreateNotify) {
                 double soon = now_ms() + SCAN_DEBOUNCE_MS;
+                double menu_soon = now_ms() + MENU_SCAN_DEBOUNCE_MS;
                 if (soon < next_scan) {
                     next_scan = soon;
+                }
+                if (menu_soon < next_menu_scan) {
+                    next_menu_scan = menu_soon;
                 }
                 shape_dirty = 1;
             } else if (ev.type == ClientMessage) {
@@ -2825,11 +3463,25 @@ int main(int argc, char **argv)
                 }
             } else if (ev.type == ConfigureNotify ||
                        ev.type == CirculateNotify) {
+                double menu_soon = now_ms() + MENU_SCAN_DEBOUNCE_MS;
+                if (menu_soon < next_menu_scan) {
+                    next_menu_scan = menu_soon;
+                }
                 shape_dirty = 1;
             } else if (ev.type == shape_event_base + ShapeNotify) {
                 XShapeEvent *se = (XShapeEvent *)&ev;
                 Overlay *o = find_overlay(se->window);
                 RingShape *rs = find_ring_shape(se->window);
+                MenuShadow *ms = find_menu_shadow_by_shadow(se->window);
+                int menu_shape_changed = 0;
+
+                for (int i = 0; i < MAX_MENU_SHADOWS; i++) {
+                    if (menu_shadows[i].valid &&
+                        menu_shadows[i].menu == se->window) {
+                        menu_shape_changed = 1;
+                        break;
+                    }
+                }
 
                 /* Our own re-shape echoes back; only react to other writers. */
                 if (o != NULL && now_ms() - o->applied_ms > SHAPE_ECHO_MS) {
@@ -2841,6 +3493,18 @@ int main(int argc, char **argv)
                     logmsg("shape of ring %#lx overwritten externally",
                            rs->win);
                     shape_dirty = 1;
+                }
+                if (ms != NULL) {
+                    double menu_soon = now_ms() + MENU_SCAN_DEBOUNCE_MS;
+                    if (menu_soon < next_menu_scan) {
+                        next_menu_scan = menu_soon;
+                    }
+                }
+                if (menu_shape_changed) {
+                    double menu_soon = now_ms() + MENU_SCAN_DEBOUNCE_MS;
+                    if (menu_soon < next_menu_scan) {
+                        next_menu_scan = menu_soon;
+                    }
                 }
             }
             if (ev.type == ConfigureNotify) {
@@ -2881,6 +3545,17 @@ int main(int argc, char **argv)
             scan();
             next_scan = now + SCAN_INTERVAL_MS;
         }
+        if (now >= next_menu_scan) {
+            scan_menu_shadows();
+            int active = 0;
+            for (int i = 0; i < MAX_MENU_SHADOWS; i++) {
+                if (menu_shadows[i].valid) {
+                    active = 1;
+                    break;
+                }
+            }
+            next_menu_scan = now + (active ? 250.0 : 2000.0);
+        }
         if (now >= next_glue) {
             for (int i = 0; i < MAX_TARGETS; i++) {
                 if (!dry_run) {
@@ -2920,10 +3595,20 @@ int main(int argc, char **argv)
                     shape_dirty = 1;
                 }
             }
+            for (int i = 0; i < MAX_MENU_SHADOWS; i++) {
+                if (menu_shadows[i].valid &&
+                    !menu_shadow_intact(&menu_shadows[i])) {
+                    next_menu_scan = now;
+                    break;
+                }
+            }
             next_shape_watch = now + SHAPE_WATCHDOG_MS;
         }
 
         double wake = next_scan < next_glue ? next_scan : next_glue;
+        if (next_menu_scan < wake) {
+            wake = next_menu_scan;
+        }
         if (next_shape < wake) {
             wake = next_shape;
         }
@@ -2956,6 +3641,7 @@ int main(int argc, char **argv)
             }
         }
     }
+    menu_shadows_restore_all();
     XSync(dpy, False);
     XCloseDisplay(dpy);
     return 0;
